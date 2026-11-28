@@ -50,7 +50,7 @@ class ProfileImages:
             PRIMARY KEY (osu, kind))''')
         columns = {r['name'] for r in self.service.store.run('PRAGMA table_info(profile_images)').fetchall()}
         for name, declaration in {'original_asset': 'TEXT', 'phase': "TEXT DEFAULT 'original'",
-                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT', 'last_error': 'TEXT', 'colour': 'TEXT'}.items():
+                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT', 'last_error': 'TEXT', 'colour': 'TEXT', 'panel_ink': 'TEXT'}.items():
             if name not in columns:
                 self.service.store.run(f'ALTER TABLE profile_images ADD COLUMN {name} {declaration}')
         # Rebuild earlier unblurred/unverified imports, preserving account links.
@@ -105,6 +105,10 @@ class ProfileImages:
             result['state'] = 'rejected' if row['moderation'] == 'Rejected' else 'pending'
             if row['ready'] and row['asset'] and row['moderation'] == 'Approved':
                 result.update(state='approved', asset=row['asset'])
+                glass = self.service.store.run("SELECT * FROM profile_images WHERE osu=? AND kind='glass'", (key,)).fetchone()
+                result['glass_pending'] = not glass or glass['moderation'] != 'Rejected'
+                if glass and glass['source'] == url and glass['original_asset'] == row['asset'] and glass['ready'] and glass['moderation'] == 'Approved':
+                    result.update(glass_asset=glass['asset'], panel_ink=json.loads(glass['panel_ink'] or '{}'), glass_pending=False)
         elif self.configured():
             result['state'] = 'pending'
         if self.configured() and key not in self.jobs:
@@ -118,6 +122,9 @@ class ProfileImages:
         try:
             async with self.lock:
                 await self.import_one(key, 'beatmap', url)
+                original = self.service.store.run("SELECT * FROM profile_images WHERE osu=? AND kind='beatmap'", (key,)).fetchone()
+                if original and original['ready'] and original['moderation'] == 'Approved':
+                    await self.import_one(key, 'glass', url)
         except Exception as exc:
             detail = str(exc) if isinstance(exc, ImageImportError) else type(exc).__name__
             self.service.store.run("UPDATE profile_images SET last_error=? WHERE osu=? AND kind='beatmap'", (detail, key))
@@ -151,6 +158,11 @@ class ProfileImages:
         parsed = urlsplit(url or '')
         if parsed.scheme != 'https' or parsed.hostname not in ('a.ppy.sh', 'assets.ppy.sh', 'osu.ppy.sh') or parsed.port not in (None, 443):
             return
+        parent = None
+        if kind == 'glass':
+            parent = self.service.store.run("SELECT * FROM profile_images WHERE osu=? AND kind='beatmap'", (osu,)).fetchone()
+            if not parent or parent['source'] != url or not parent['ready'] or parent['moderation'] != 'Approved':
+                return
         row = self.service.store.run('SELECT * FROM profile_images WHERE osu=? AND kind=?', (osu, kind)).fetchone()
         now = time.time()
         if row and row['source'] == url and (row['retry_after'] > now or row['moderation'] == 'Rejected'):
@@ -167,6 +179,8 @@ class ProfileImages:
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (osu, kind, url, None, operation, now + 3600, 0, phase, original, 'Unknown', 2, source_hash,
              row['colour'] if row and row['source'] == url else None))
+        if kind == 'glass' and row and row['source'] == url:
+            self.service.store.run('UPDATE profile_images SET panel_ink=? WHERE osu=? AND kind=?', (row['panel_ink'], osu, kind))
         if not operation:
             async with self.service.http.get(url, allow_redirects=False) as response:
                 if response.status != 200:
@@ -176,7 +190,14 @@ class ProfileImages:
                     content.extend(chunk)
                     if len(content) > 5 * 1024 * 1024:
                         raise ImageImportError('Image exceeds the 5 MB limit')
-            normalized = await asyncio.to_thread(prepare_image, content, kind)
+            normalized = await asyncio.to_thread(prepare_image, content, 'beatmap' if kind == 'glass' else kind)
+            if kind == 'glass':
+                if hashlib.sha256(normalized).hexdigest() != parent['source_hash']:
+                    raise ImageImportError('Beatmap artwork changed; blurred derivative withheld')
+                from tv_glass import glass_image
+                normalized, inks = await asyncio.to_thread(glass_image, normalized)
+                self.service.store.run('UPDATE profile_images SET panel_ink=?, original_asset=? WHERE osu=? AND kind=?',
+                                       (json.dumps(inks), parent['asset'], osu, kind))
             if kind == 'beatmap':
                 colour = await asyncio.to_thread(dominant_colour, normalized)
                 self.service.store.run('UPDATE profile_images SET colour=? WHERE osu=? AND kind=?', (json.dumps(colour), osu, kind))
