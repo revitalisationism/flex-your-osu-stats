@@ -10,6 +10,10 @@ from urllib.parse import urlsplit
 import aiohttp
 
 
+class ImageImportError(ValueError):
+    """An intentionally public-safe diagnostic; never contains response bodies or keys."""
+
+
 def prepare_image(content, kind, blur=False):
     from PIL import Image, ImageFilter
     Image.MAX_IMAGE_PIXELS = 16000000
@@ -35,7 +39,7 @@ class ProfileImages:
             PRIMARY KEY (osu, kind))''')
         columns = {r['name'] for r in self.service.store.run('PRAGMA table_info(profile_images)').fetchall()}
         for name, declaration in {'original_asset': 'TEXT', 'phase': "TEXT DEFAULT 'original'",
-                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT'}.items():
+                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT', 'last_error': 'TEXT'}.items():
             if name not in columns:
                 self.service.store.run(f'ALTER TABLE profile_images ADD COLUMN {name} {declaration}')
         # Rebuild earlier unblurred/unverified imports, preserving account links.
@@ -43,6 +47,25 @@ class ProfileImages:
 
     def configured(self):
         return bool(os.getenv('ROBLOX_ASSET_API_KEY') and os.getenv('ROBLOX_ASSET_CREATOR_ID'))
+
+    def retry(self, osu):
+        if osu not in self.jobs:
+            self.service.store.run("UPDATE profile_images SET retry_after=0 WHERE osu=? AND moderation<>'Rejected'", (osu,))
+
+    def diagnostic(self, osu):
+        lines = ['Image upload configured: ' + ('yes' if self.configured() else 'no'),
+                 'Import running/queued: ' + ('yes' if osu in self.jobs else 'no')]
+        rows = {r['kind']: r for r in self.service.store.run('SELECT * FROM profile_images WHERE osu=?', (osu,)).fetchall()}
+        for kind in ('avatar', 'banner'):
+            row = rows.get(kind)
+            if not row:
+                lines.append(f'{kind}: no import recorded (profile not fetched or image URL unavailable).')
+                continue
+            delay = max(0, int(row['retry_after'] - time.time()))
+            lines.append(f"{kind}: {row['moderation']}; phase={row['phase']}; asset={row['asset'] or 'none'}; retry in {delay}s")
+            if row['last_error']:
+                lines.append('Last error: ' + row['last_error'])
+        return '\n'.join(lines)
 
     def assets(self, osu, user):
         rows = self.service.store.run('SELECT * FROM profile_images WHERE osu=?', (osu,)).fetchall()
@@ -64,9 +87,11 @@ class ProfileImages:
                 for kind, url in (('avatar', user.get('avatar_url')), ('banner', (user.get('cover') or {}).get('url'))):
                     try:
                         await self.import_one(osu, kind, url)
-                    except Exception:
+                    except Exception as exc:
                         # Failure leaves the existing approved image/fallback in place.
-                        print(f'Profile image import pending/failed: osu={osu}, kind={kind}')
+                        detail = str(exc) if isinstance(exc, ImageImportError) else type(exc).__name__
+                        self.service.store.run('UPDATE profile_images SET last_error=? WHERE osu=? AND kind=?', (detail, osu, kind))
+                        print(f'Profile image import failed: osu={osu}, kind={kind}, error={detail}', flush=True)
         finally:
             self.jobs.discard(osu)
 
@@ -74,7 +99,8 @@ class ProfileImages:
         async with self.service.http.request(method, 'https://apis.roblox.com' + path,
                 headers={'x-api-key': os.environ['ROBLOX_ASSET_API_KEY']}, allow_redirects=False, **kwargs) as response:
             if response.status not in (200, 201, 202):
-                raise ValueError(f'Roblox image API returned {response.status}')
+                hint = ' Check Assets Read/Write permissions, key owner, creator ID and allowed IPs.' if response.status in (401, 403) else ''
+                raise ImageImportError(f'Roblox {method} image API returned HTTP {response.status}.' + hint)
             return await response.json()
 
     async def import_one(self, osu, kind, url):
@@ -99,12 +125,12 @@ class ProfileImages:
         if not operation:
             async with self.service.http.get(url, allow_redirects=False) as response:
                 if response.status != 200:
-                    raise ValueError('Image download failed')
+                    raise ImageImportError(f'osu image download returned HTTP {response.status}')
                 content = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     content.extend(chunk)
                     if len(content) > 5 * 1024 * 1024:
-                        raise ValueError('Image is too large')
+                        raise ImageImportError('Image exceeds the 5 MB limit')
             normalized = await asyncio.to_thread(prepare_image, content, kind)
             current_hash = hashlib.sha256(normalized).hexdigest()
             if phase == 'display':
@@ -120,7 +146,7 @@ class ProfileImages:
             creator_type = os.getenv('ROBLOX_ASSET_CREATOR_TYPE', 'userId')
             creator = os.environ['ROBLOX_ASSET_CREATOR_ID']
             if creator_type not in ('userId', 'groupId') or not creator.isdigit():
-                raise ValueError('Invalid asset creator')
+                raise ImageImportError('Invalid ROBLOX_ASSET_CREATOR_TYPE or ROBLOX_ASSET_CREATOR_ID')
             data = aiohttp.FormData()
             data.add_field('request', json.dumps({'assetType': 'Image', 'displayName': f'osu {osu} {kind}',
                 'description': 'Linked osu profile image', 'creationContext': {'creator': {creator_type: creator}, 'expectedPrice': 0}}))
@@ -152,7 +178,7 @@ class ProfileImages:
         return (data.get('moderationResult') or {}).get('moderationState', 'Unknown')
 
     async def check_moderation(self, osu, kind, asset, phase):
-        self.service.store.run("UPDATE profile_images SET ready=0, moderation='Unknown', retry_after=? WHERE osu=? AND kind=?",
+        self.service.store.run("UPDATE profile_images SET ready=0, moderation='Unknown', last_error=NULL, retry_after=? WHERE osu=? AND kind=?",
                                (time.time() + 60, osu, kind))
         state = await self.moderation(asset)
         if kind == 'banner' and phase == 'display' and state == 'Approved':

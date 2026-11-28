@@ -263,6 +263,30 @@ class Service:
                 f"[Sign in to osu!]({service.base}/oauth/start?ticket={ticket})\n"
                 'Then approve the osu! ID inside Roblox. Never share this link.', ephemeral=True)
 
+        @tree.command(name='imagestatus', description='Privately check your linked osu profile image uploads')
+        async def imagestatus(interaction: discord.Interaction, retry: bool = False):
+            uid = str(interaction.user.id)
+            try:
+                service.throttle(('image-diagnostic', uid), 60 if retry else 3)
+            except web.HTTPTooManyRequests:
+                await interaction.response.send_message('Please wait before checking again.', ephemeral=True)
+                return
+            row = service.store.run('SELECT roblox, osu FROM links WHERE discord=?', (uid,)).fetchone()
+            if not row:
+                await interaction.response.send_message('Finish linking your account first.', ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            images = service.profiles.images
+            note = ''
+            if retry:
+                images.retry(row['osu'])
+                try:
+                    await service.profiles.stats(row['roblox'])
+                    note = '\nRetry requested. Run /imagestatus again in 30 seconds. Rejected images remain hidden.'
+                except Exception:
+                    note = '\nCould not fetch your osu profile to start the retry. Try again later.'
+            await interaction.followup.send(images.diagnostic(row['osu']) + note, ephemeral=True)
+
         @web.middleware
         async def headers(request, handler):
             try:
@@ -280,7 +304,7 @@ class Service:
         app.router.add_get('/oauth/callback', self.callback)
         app.router.add_route('*', '/game/{roblox}/{action}', self.game)
         app.router.add_get('/health', lambda request: web.json_response({
-            'ok': True, 'version': 'profile-images-v2',
+            'ok': True, 'version': 'profile-images-v3',
             'image_import_configured': self.profiles.images.configured()}))
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as self.http:
             runner = web.AppRunner(app, access_log=None)
