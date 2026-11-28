@@ -72,7 +72,7 @@ class ProfileImages:
         urls = {'avatar': user.get('avatar_url'), 'banner': (user.get('cover') or {}).get('url')}
         result = {row['kind'] + '_asset': row['asset'] for row in rows
                   if row['source'] == urls.get(row['kind']) and row['asset'] and row['ready']
-                  and row['moderation'] == 'Approved' and row['retry_after'] > time.time()}
+                  and row['moderation'] == 'Approved'}
         if self.configured() and osu not in self.jobs:
             self.jobs.add(osu)
             task = asyncio.create_task(self.import_profile(osu, user))
@@ -178,7 +178,9 @@ class ProfileImages:
         return (data.get('moderationResult') or {}).get('moderationState', 'Unknown')
 
     async def check_moderation(self, osu, kind, asset, phase):
-        self.service.store.run("UPDATE profile_images SET ready=0, moderation='Unknown', last_error=NULL, retry_after=? WHERE osu=? AND kind=?",
+        # A scheduled recheck does not revoke the last successful approval.
+        # Keep it during network failures; an actual non-approved result hides it below.
+        self.service.store.run("UPDATE profile_images SET last_error=NULL, retry_after=? WHERE osu=? AND kind=?",
                                (time.time() + 60, osu, kind))
         state = await self.moderation(asset)
         if kind == 'banner' and phase == 'display' and state == 'Approved':
