@@ -19,13 +19,24 @@ def prepare_image(content, kind, blur=False):
     Image.MAX_IMAGE_PIXELS = 16000000
     with Image.open(io.BytesIO(content)) as source:
         source.seek(0)
-        source.thumbnail((1024, 512) if kind == 'banner' else (256, 256))
+        source.thumbnail((1024, 512) if kind in ('banner', 'beatmap') else (256, 256))
         picture = source.convert('RGBA')
         if blur and kind == 'banner':
             picture = picture.filter(ImageFilter.GaussianBlur(radius=max(6, picture.width / 45)))
         output = io.BytesIO()
         picture.save(output, format='PNG')
         return output.getvalue()
+
+
+def dominant_colour(content):
+    """Return one colour only; never expose unapproved image pixels/layout."""
+    from PIL import Image
+    with Image.open(io.BytesIO(content)) as image:
+        image = image.convert('RGB')
+        image.thumbnail((64, 64))
+        quantized = image.quantize(colors=8)
+        _, index = max(quantized.getcolors(), key=lambda item: item[0])
+        return quantized.getpalette()[index * 3:index * 3 + 3]
 
 
 class ProfileImages:
@@ -39,7 +50,7 @@ class ProfileImages:
             PRIMARY KEY (osu, kind))''')
         columns = {r['name'] for r in self.service.store.run('PRAGMA table_info(profile_images)').fetchall()}
         for name, declaration in {'original_asset': 'TEXT', 'phase': "TEXT DEFAULT 'original'",
-                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT', 'last_error': 'TEXT'}.items():
+                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT', 'last_error': 'TEXT', 'colour': 'TEXT'}.items():
             if name not in columns:
                 self.service.store.run(f'ALTER TABLE profile_images ADD COLUMN {name} {declaration}')
         # Rebuild earlier unblurred/unverified imports, preserving account links.
@@ -81,6 +92,39 @@ class ProfileImages:
             task.add_done_callback(self.service.image_tasks.discard)
         return result
 
+    def beatmap_assets(self, set_id):
+        result = {'state': 'unavailable', 'colour': [65, 45, 85]}
+        if type(set_id) is not int or set_id <= 0:
+            return result
+        key = f'beatmap:{set_id}'
+        url = f'https://assets.ppy.sh/beatmaps/{set_id}/covers/cover@2x.jpg'
+        row = self.service.store.run("SELECT * FROM profile_images WHERE osu=? AND kind='beatmap'", (key,)).fetchone()
+        if row and row['source'] == url:
+            if row['colour']:
+                result['colour'] = json.loads(row['colour'])
+            result['state'] = 'rejected' if row['moderation'] == 'Rejected' else 'pending'
+            if row['ready'] and row['asset'] and row['moderation'] == 'Approved':
+                result.update(state='approved', asset=row['asset'])
+        elif self.configured():
+            result['state'] = 'pending'
+        if self.configured() and key not in self.jobs:
+            self.jobs.add(key)
+            task = asyncio.create_task(self.import_beatmap(key, url))
+            self.service.image_tasks.add(task)
+            task.add_done_callback(self.service.image_tasks.discard)
+        return result
+
+    async def import_beatmap(self, key, url):
+        try:
+            async with self.lock:
+                await self.import_one(key, 'beatmap', url)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ImageImportError) else type(exc).__name__
+            self.service.store.run("UPDATE profile_images SET last_error=? WHERE osu=? AND kind='beatmap'", (detail, key))
+            print(f'Beatmap image import failed: {key}, error={detail}', flush=True)
+        finally:
+            self.jobs.discard(key)
+
     async def import_profile(self, osu, user):
         try:
             async with self.lock:
@@ -119,9 +163,10 @@ class ProfileImages:
         original = row['original_asset'] if row and row['source'] == url else None
         source_hash = row['source_hash'] if row and row['source'] == url else None
         self.service.store.run('''INSERT OR REPLACE INTO profile_images
-            (osu,kind,source,asset,operation,retry_after,ready,phase,original_asset,moderation,variant,source_hash)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
-            (osu, kind, url, None, operation, now + 3600, 0, phase, original, 'Unknown', 2, source_hash))
+            (osu,kind,source,asset,operation,retry_after,ready,phase,original_asset,moderation,variant,source_hash,colour)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (osu, kind, url, None, operation, now + 3600, 0, phase, original, 'Unknown', 2, source_hash,
+             row['colour'] if row and row['source'] == url else None))
         if not operation:
             async with self.service.http.get(url, allow_redirects=False) as response:
                 if response.status != 200:
@@ -132,6 +177,9 @@ class ProfileImages:
                     if len(content) > 5 * 1024 * 1024:
                         raise ImageImportError('Image exceeds the 5 MB limit')
             normalized = await asyncio.to_thread(prepare_image, content, kind)
+            if kind == 'beatmap':
+                colour = await asyncio.to_thread(dominant_colour, normalized)
+                self.service.store.run('UPDATE profile_images SET colour=? WHERE osu=? AND kind=?', (json.dumps(colour), osu, kind))
             current_hash = hashlib.sha256(normalized).hexdigest()
             if phase == 'display':
                 if current_hash != source_hash:

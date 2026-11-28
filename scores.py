@@ -67,6 +67,7 @@ async def showcase(profiles, roblox, kind):
     if not current or current['osu'] != osu or profiles.preferences(roblox) != prefs:
         raise web.HTTPConflict(text='Link or settings changed. Try again.')
     return {'available': True, 'osu_id': str(osu), 'mode': mode,
+            'background': profiles.images.beatmap_assets(beatmapset.get('id') or beatmap.get('beatmapset_id')),
             'title': f"{beatmapset.get('artist', '')} - {beatmapset.get('title', 'Beatmap')} [{beatmap.get('version', '')}]"[:220],
             'pp': score.get('pp'), 'score': score.get('total_score', score.get('score')),
             'accuracy': score.get('accuracy'), 'combo': score.get('max_combo'), 'max_combo': maximum,
