@@ -279,7 +279,9 @@ class Service:
         app.router.add_post('/oauth/start', self.start)
         app.router.add_get('/oauth/callback', self.callback)
         app.router.add_route('*', '/game/{roblox}/{action}', self.game)
-        app.router.add_get('/health', lambda request: web.json_response({'ok': True, 'version': 'overhead-profiles-v1'}))
+        app.router.add_get('/health', lambda request: web.json_response({
+            'ok': True, 'version': 'profile-images-v2',
+            'image_import_configured': self.profiles.images.configured()}))
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as self.http:
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()

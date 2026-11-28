@@ -1,12 +1,27 @@
 """Optional Roblox-moderated image imports. Credentials stay on the backend."""
 import asyncio
 import io
+import hashlib
 import json
 import os
 import re
 import time
 from urllib.parse import urlsplit
 import aiohttp
+
+
+def prepare_image(content, kind, blur=False):
+    from PIL import Image, ImageFilter
+    Image.MAX_IMAGE_PIXELS = 16000000
+    with Image.open(io.BytesIO(content)) as source:
+        source.seek(0)
+        source.thumbnail((1024, 512) if kind == 'banner' else (256, 256))
+        picture = source.convert('RGBA')
+        if blur and kind == 'banner':
+            picture = picture.filter(ImageFilter.GaussianBlur(radius=max(6, picture.width / 45)))
+        output = io.BytesIO()
+        picture.save(output, format='PNG')
+        return output.getvalue()
 
 
 class ProfileImages:
@@ -18,13 +33,23 @@ class ProfileImages:
             osu TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
             asset TEXT, operation TEXT, retry_after REAL NOT NULL, ready INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (osu, kind))''')
+        columns = {r['name'] for r in self.service.store.run('PRAGMA table_info(profile_images)').fetchall()}
+        for name, declaration in {'original_asset': 'TEXT', 'phase': "TEXT DEFAULT 'original'",
+                                  'moderation': "TEXT DEFAULT 'Unknown'", 'variant': 'INTEGER DEFAULT 0', 'source_hash': 'TEXT'}.items():
+            if name not in columns:
+                self.service.store.run(f'ALTER TABLE profile_images ADD COLUMN {name} {declaration}')
+        # Rebuild earlier unblurred/unverified imports, preserving account links.
+        self.service.store.run("UPDATE profile_images SET asset=NULL, operation=NULL, ready=0, retry_after=0, variant=2 WHERE variant<>2")
 
     def configured(self):
         return bool(os.getenv('ROBLOX_ASSET_API_KEY') and os.getenv('ROBLOX_ASSET_CREATOR_ID'))
 
     def assets(self, osu, user):
         rows = self.service.store.run('SELECT * FROM profile_images WHERE osu=?', (osu,)).fetchall()
-        result = {row['kind'] + '_asset': row['asset'] for row in rows if row['asset']}
+        urls = {'avatar': user.get('avatar_url'), 'banner': (user.get('cover') or {}).get('url')}
+        result = {row['kind'] + '_asset': row['asset'] for row in rows
+                  if row['source'] == urls.get(row['kind']) and row['asset'] and row['ready']
+                  and row['moderation'] == 'Approved' and row['retry_after'] > time.time()}
         if self.configured() and osu not in self.jobs:
             self.jobs.add(osu)
             task = asyncio.create_task(self.import_profile(osu, user))
@@ -58,12 +83,19 @@ class ProfileImages:
             return
         row = self.service.store.run('SELECT * FROM profile_images WHERE osu=? AND kind=?', (osu, kind)).fetchone()
         now = time.time()
-        if row and (row['retry_after'] > now or (row['source'] == url and row['ready'])):
+        if row and row['source'] == url and (row['retry_after'] > now or row['moderation'] == 'Rejected'):
+            return
+        if row and row['source'] == url and row['asset']:
+            await self.check_moderation(osu, kind, row['asset'], row['phase'])
             return
         operation = row['operation'] if row and row['source'] == url else None
-        previous = row['asset'] if row else None
-        self.service.store.run('INSERT OR REPLACE INTO profile_images VALUES (?,?,?,?,?,?,?)',
-            (osu, kind, url, previous, operation, now + 3600, 0))
+        phase = row['phase'] if row and row['source'] == url else 'original'
+        original = row['original_asset'] if row and row['source'] == url else None
+        source_hash = row['source_hash'] if row and row['source'] == url else None
+        self.service.store.run('''INSERT OR REPLACE INTO profile_images
+            (osu,kind,source,asset,operation,retry_after,ready,phase,original_asset,moderation,variant,source_hash)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (osu, kind, url, None, operation, now + 3600, 0, phase, original, 'Unknown', 2, source_hash))
         if not operation:
             async with self.service.http.get(url, allow_redirects=False) as response:
                 if response.status != 200:
@@ -73,23 +105,25 @@ class ProfileImages:
                     content.extend(chunk)
                     if len(content) > 5 * 1024 * 1024:
                         raise ValueError('Image is too large')
-            def normalize():
-                from PIL import Image
-                Image.MAX_IMAGE_PIXELS = 16000000
-                with Image.open(io.BytesIO(content)) as source:
-                    source.seek(0)
-                    source.thumbnail((1024, 512) if kind == 'banner' else (256, 256))
-                    output = io.BytesIO()
-                    source.convert('RGBA').save(output, format='PNG')
-                    return output.getvalue()
-            png = await asyncio.to_thread(normalize)
+            normalized = await asyncio.to_thread(prepare_image, content, kind)
+            current_hash = hashlib.sha256(normalized).hexdigest()
+            if phase == 'display':
+                if current_hash != source_hash:
+                    self.service.store.run("UPDATE profile_images SET phase='original', original_asset=NULL, source_hash=NULL, retry_after=0 WHERE osu=? AND kind=?", (osu, kind))
+                    return
+                # Do not create altered versions of images rejected by moderation.
+                if await self.moderation(original) != 'Approved':
+                    self.service.store.run("UPDATE profile_images SET moderation='Unknown', ready=0 WHERE osu=? AND kind=?", (osu, kind))
+                    return
+            png = await asyncio.to_thread(prepare_image, normalized, kind, True) if phase == 'display' else normalized
+            self.service.store.run('UPDATE profile_images SET source_hash=? WHERE osu=? AND kind=?', (current_hash, osu, kind))
             creator_type = os.getenv('ROBLOX_ASSET_CREATOR_TYPE', 'userId')
             creator = os.environ['ROBLOX_ASSET_CREATOR_ID']
             if creator_type not in ('userId', 'groupId') or not creator.isdigit():
                 raise ValueError('Invalid asset creator')
             data = aiohttp.FormData()
             data.add_field('request', json.dumps({'assetType': 'Image', 'displayName': f'osu {osu} {kind}',
-                'description': 'Linked osu profile image', 'creationContext': {'creator': {creator_type: creator}}}))
+                'description': 'Linked osu profile image', 'creationContext': {'creator': {creator_type: creator}, 'expectedPrice': 0}}))
             data.add_field('fileContent', png, filename=kind + '.png', content_type='image/png')
             result = await self.api('POST', '/assets/v1/assets', data=data)
             operation = result['path']
@@ -105,8 +139,29 @@ class ProfileImages:
                 asset = str((result.get('response') or {}).get('assetId', ''))
                 if not asset.isdigit():
                     raise ValueError('Image operation failed')
-                self.service.store.run('UPDATE profile_images SET asset=?, operation=NULL, ready=1, retry_after=? WHERE osu=? AND kind=?',
-                                       (asset, now + 86400, osu, kind))
+                self.service.store.run('UPDATE profile_images SET asset=?, operation=NULL WHERE osu=? AND kind=?', (asset, osu, kind))
+                await self.check_moderation(osu, kind, asset, phase)
                 return
             await asyncio.sleep(2)
         self.service.store.run('UPDATE profile_images SET retry_after=? WHERE osu=? AND kind=?', (time.time() + 60, osu, kind))
+
+    async def moderation(self, asset):
+        if not asset or not str(asset).isdigit():
+            return 'Unknown'
+        data = await self.api('GET', '/assets/v1/assets/' + str(asset))
+        return (data.get('moderationResult') or {}).get('moderationState', 'Unknown')
+
+    async def check_moderation(self, osu, kind, asset, phase):
+        self.service.store.run("UPDATE profile_images SET ready=0, moderation='Unknown', retry_after=? WHERE osu=? AND kind=?",
+                               (time.time() + 60, osu, kind))
+        state = await self.moderation(asset)
+        if kind == 'banner' and phase == 'display' and state == 'Approved':
+            original = self.service.store.run('SELECT original_asset FROM profile_images WHERE osu=? AND kind=?', (osu, kind)).fetchone()['original_asset']
+            state = await self.moderation(original)
+        if state == 'Approved' and kind == 'banner' and phase == 'original':
+            # The original never goes to game clients; next pass uploads the blurred version.
+            self.service.store.run("UPDATE profile_images SET original_asset=?, asset=NULL, phase='display', moderation='Reviewing', retry_after=0 WHERE osu=? AND kind=?",
+                                   (asset, osu, kind))
+            return
+        self.service.store.run('UPDATE profile_images SET ready=?, moderation=?, retry_after=? WHERE osu=? AND kind=?',
+                               (int(state == 'Approved'), state, time.time() + (600 if state == 'Approved' else 60), osu, kind))

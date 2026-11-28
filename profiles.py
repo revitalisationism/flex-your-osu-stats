@@ -42,8 +42,11 @@ class Profiles:
         try:
             mapping = json.loads(Path(os.getenv('PROFILE_ASSETS_PATH', 'profile-assets.json')).read_text())
             item = mapping.get(str(osu), {})
+            if item.get('reviewed') is not True:
+                return {}
             return {key: str(item[key]) for key in ('avatar_asset', 'banner_asset')
-                    if re.fullmatch(r'[1-9][0-9]{0,19}', str(item.get(key, '')))}
+                    if (key != 'banner_asset' or item.get('banner_blurred') is True)
+                    and re.fullmatch(r'[1-9][0-9]{0,19}', str(item.get(key, '')))}
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 
