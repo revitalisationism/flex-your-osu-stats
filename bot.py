@@ -198,6 +198,9 @@ class Service:
             return web.json_response(await self.profiles.activity(roblox))
         if action == 'stats' and request.method == 'GET':
             return web.json_response(await self.profiles.stats(roblox))
+        if action in ('topplay', 'recentplay') and request.method == 'GET':
+            from scores import showcase
+            return web.json_response(await showcase(self.profiles, roblox, action))
         if action == 'challenge' and request.method == 'POST':
             if self.store.run('SELECT 1 FROM links WHERE roblox=?', (roblox,)).fetchone():
                 raise web.HTTPConflict(text='Already linked. Use /osuunlink first.')
@@ -304,7 +307,7 @@ class Service:
         app.router.add_get('/oauth/callback', self.callback)
         app.router.add_route('*', '/game/{roblox}/{action}', self.game)
         app.router.add_get('/health', lambda request: web.json_response({
-            'ok': True, 'version': 'profile-images-v3',
+            'ok': True, 'version': 'score-tvs-v1',
             'image_import_configured': self.profiles.images.configured()}))
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as self.http:
             runner = web.AppRunner(app, access_log=None)

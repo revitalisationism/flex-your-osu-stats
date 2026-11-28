@@ -8,7 +8,7 @@ from aiohttp import web
 from profile_images import ProfileImages
 
 MODES = ('osu', 'mania', 'taiko', 'fruits')
-DEFAULTS = {'mode': 'osu', 'hide_rank': False, 'announce_scores': False}
+DEFAULTS = {'mode': 'osu', 'hide_rank': False, 'announce_scores': False, 'hide_flag': False}
 
 
 class Profiles:
@@ -20,21 +20,26 @@ class Profiles:
         self.store.run('''CREATE TABLE IF NOT EXISTS preferences (
             roblox TEXT PRIMARY KEY, mode TEXT NOT NULL, hide_rank INTEGER NOT NULL,
             announce_scores INTEGER NOT NULL)''')
+        if 'hide_flag' not in {r['name'] for r in self.store.run('PRAGMA table_info(preferences)').fetchall()}:
+            self.store.run('ALTER TABLE preferences ADD COLUMN hide_flag INTEGER NOT NULL DEFAULT 0')
 
     def preferences(self, roblox):
         row = self.store.run('SELECT * FROM preferences WHERE roblox=?', (roblox,)).fetchone()
         if not row:
             return dict(DEFAULTS)
         return {'mode': row['mode'], 'hide_rank': bool(row['hide_rank']),
-                'announce_scores': bool(row['announce_scores'])}
+                'announce_scores': bool(row['announce_scores']), 'hide_flag': bool(row['hide_flag'])}
 
     def save(self, roblox, data):
+        # Older game servers must preserve the new preference when saving.
+        if isinstance(data, dict) and set(data) == set(DEFAULTS) - {'hide_flag'}:
+            data = {**data, 'hide_flag': self.preferences(roblox)['hide_flag']}
         if not isinstance(data, dict) or set(data) != set(DEFAULTS):
             raise web.HTTPBadRequest(text='Expected mode, hide_rank and announce_scores.')
-        if data['mode'] not in MODES or any(type(data[k]) is not bool for k in ('hide_rank', 'announce_scores')):
+        if not isinstance(data['mode'], str) or data['mode'] not in MODES or any(type(data[k]) is not bool for k in ('hide_rank', 'announce_scores', 'hide_flag')):
             raise web.HTTPBadRequest(text='Invalid display settings.')
-        self.store.run('INSERT OR REPLACE INTO preferences VALUES (?,?,?,?)',
-                       (roblox, data['mode'], data['hide_rank'], data['announce_scores']))
+        self.store.run('INSERT OR REPLACE INTO preferences (roblox,mode,hide_rank,announce_scores,hide_flag) VALUES (?,?,?,?,?)',
+                       (roblox, data['mode'], data['hide_rank'], data['announce_scores'], data['hide_flag']))
         return self.preferences(roblox)
 
     def assets(self, osu):
@@ -61,7 +66,7 @@ class Profiles:
                     self.service.access_token = token['access_token']
                     self.service.access_until = now + max(0, token['expires_in'] - 60)
                 result = await self.service.osu_request('GET', path,
-                    headers={'Authorization': 'Bearer ' + self.service.access_token})
+                    headers={'Authorization': 'Bearer ' + self.service.access_token, 'x-api-version': '20220705'})
                 self.cache[path] = (now + ttl, result)
             return self.cache[path][1]
 
@@ -79,7 +84,7 @@ class Profiles:
             raise web.HTTPConflict(text='Settings changed. Refresh the profile.')
         stats = user.get('statistics') or {}
         result = {'linked': True, 'osu_id': int(osu), 'username': user['username'],
-                  'country_code': user.get('country_code', ''), 'settings': prefs,
+                  'country_code': '' if prefs['hide_flag'] else user.get('country_code', ''), 'settings': prefs,
                   'avatar_url': user.get('avatar_url'), 'banner_url': (user.get('cover') or {}).get('url'),
                   **self.images.assets(osu, user), **self.assets(osu)}
         # Hidden performance data is not sent to the game for replication.
