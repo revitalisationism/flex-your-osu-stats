@@ -124,14 +124,19 @@ class Service:
 <p>After signing in, approve your osu! ID inside Roblox.</p></body></html>''')
             response.headers['Cache-Control'] = 'no-store'
             response.headers['Referrer-Policy'] = 'no-referrer'
-            response.headers['Content-Security-Policy'] = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+            response.headers['Content-Security-Policy'] = "default-src 'none'; form-action 'self' https://osu.ppy.sh; frame-ancestors 'none'; base-uri 'none'"
             response.set_cookie('link_start_' + digest(nonce), nonce, secure=True, httponly=True,
                                 samesite='Lax', max_age=600, path='/oauth')
             return response
         nonce = form.get('nonce', '')
-        if (request.headers.get('Origin') != self.base or not nonce or
+        # Our no-referrer policy makes browsers send Origin: null for form POSTs.
+        # The unpredictable form nonce must still match this browser's secure cookie.
+        # Reject explicit foreign origins, but allow privacy-stripped origins.
+        if (request.headers.get('Origin') not in (None, 'null', self.base) or
+                not re.fullmatch(r'[A-Za-z0-9_-]{43}', nonce) or
                 not hmac.compare_digest(nonce, request.cookies.get('link_start_' + digest(nonce), ''))):
-            raise web.HTTPBadRequest(text='Invalid browser session. Reopen your Discord sign-in link.')
+            raise web.HTTPBadRequest(text='Browser verification failed. Open the Discord sign-in link in your '
+                                    'normal browser, allow cookies for this site, and press Continue there.')
         state, cookie = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.store.run('INSERT INTO oauth_sessions VALUES (?,?,?,?,?,?)',
                        (digest(state), digest(cookie), row['roblox'], row['code'], row['ticket'], row['expires']))
@@ -287,7 +292,7 @@ class Service:
         app.router.add_post('/oauth/start', self.start)
         app.router.add_get('/oauth/callback', self.callback)
         app.router.add_route('*', '/game/{roblox}/{action}', self.game)
-        app.router.add_get('/health', lambda request: web.json_response({'ok': True, 'version': 'reusable-links-v2'}))
+        app.router.add_get('/health', lambda request: web.json_response({'ok': True, 'version': 'reusable-links-v3'}))
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as self.http:
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()

@@ -7,14 +7,17 @@ and Roblox server/client scripts. It defaults to osu!standard statistics.
 
 1. In the Roblox game, type `/osulink`. A private panel shows a code valid for ten minutes.
 2. In Discord, use `/link code:THE_CODE`. The bot privately provides an osu! sign-in link.
-3. Sign in on osu.ppy.sh and authorize the application. The backend reads the authenticated
+3. Open the link, click Continue to osu!, then sign in on osu.ppy.sh and authorize the application. The backend reads the authenticated
    user's ID from `/api/v2/me`; entering someone else's username cannot verify their account.
 4. The success page shows your osu! ID. Back in Roblox, type `/osuapprove YOUR_OSU_ID`.
 5. Use `/osustats` to display PP, rank and accuracy, or `/osuunlink` to remove the mapping.
 
 The Roblox server supplies Player.UserId. Clients never choose the Roblox ID sent to the API.
-The database enforces unique Roblox, Discord and osu! IDs. Codes and OAuth tickets are hashed,
-expire after ten minutes and are consumed. OAuth has state and a secure browser cookie.
+The database enforces unique Roblox, Discord and osu! IDs. Codes and OAuth tickets are hashed
+and expire after ten minutes. Discord links can be reopened until expiry or replacement;
+after verification they show the Roblox approval instructions. Each sign-in attempt has
+its own single-use OAuth state and secure browser cookie, so separate tabs do not invalidate
+one another. Only the first successful verification can set the osu! identity.
 Only the originating Roblox player can approve the verified osu! ID. Do not share codes,
 authorization links, or approve another person's account. This proves account access; it
 cannot prevent people deliberately sharing their accounts or credentials.
@@ -52,7 +55,8 @@ Upstream failures retain the previous attributes until a successful refresh.
 Authenticated endpoints: POST /game/{robloxId}/challenge, POST /game/{robloxId}/approve
 with JSON `{"osu_id":"123"}`, POST /game/{robloxId}/unlink, and GET /game/{robloxId}/stats.
 All require `Authorization: Bearer GAME_API_KEY`. Roblox calls them server-side only.
-Public endpoints: /oauth/start, /oauth/callback, /health.
+Public endpoints: /oauth/start, /oauth/callback, /health. The health response includes
+`"version":"reusable-links-v3"` so you can verify that this update was deployed.
 
 Run one process/replica with persistent storage for links.sqlite3. Back up that database;
 do not deploy it on ephemeral storage. Terminate TLS at your host/reverse proxy, disable
