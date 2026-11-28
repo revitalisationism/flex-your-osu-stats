@@ -105,6 +105,8 @@ class ProfileImages:
             result['state'] = 'rejected' if row['moderation'] == 'Rejected' else 'pending'
             if row['ready'] and row['asset'] and row['moderation'] == 'Approved':
                 result.update(state='approved', asset=row['asset'])
+                if row['panel_ink']:
+                    result['panel_ink'] = json.loads(row['panel_ink'])
                 glass = self.service.store.run("SELECT * FROM profile_images WHERE osu=? AND kind='glass'", (key,)).fetchone()
                 result['glass_pending'] = not glass or glass['moderation'] != 'Rejected'
                 if glass and glass['source'] == url and glass['original_asset'] == row['asset'] and glass['ready'] and glass['moderation'] == 'Approved':
@@ -123,8 +125,22 @@ class ProfileImages:
             async with self.lock:
                 await self.import_one(key, 'beatmap', url)
                 original = self.service.store.run("SELECT * FROM profile_images WHERE osu=? AND kind='beatmap'", (key,)).fetchone()
-                if original and original['ready'] and original['moderation'] == 'Approved':
-                    await self.import_one(key, 'glass', url)
+                if original and original['ready'] and original['moderation'] == 'Approved' and not original['panel_ink']:
+                    # Only measure brightness; Roblox now renders the blur itself.
+                    async with self.service.http.get(url, allow_redirects=False) as response:
+                        if response.status != 200:
+                            raise ImageImportError(f'Beatmap colour download returned HTTP {response.status}')
+                        content = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            content.extend(chunk)
+                            if len(content) > 5 * 1024 * 1024:
+                                raise ImageImportError('Image exceeds the 5 MB limit')
+                    normalized = await asyncio.to_thread(prepare_image, content, 'beatmap')
+                    if hashlib.sha256(normalized).hexdigest() != original['source_hash']:
+                        raise ImageImportError('Beatmap artwork changed; brightness measurement withheld')
+                    from tv_glass import glass_image
+                    _, inks = await asyncio.to_thread(glass_image, normalized)
+                    self.service.store.run("UPDATE profile_images SET panel_ink=? WHERE osu=? AND kind='beatmap'", (json.dumps(inks), key))
         except Exception as exc:
             detail = str(exc) if isinstance(exc, ImageImportError) else type(exc).__name__
             self.service.store.run("UPDATE profile_images SET last_error=? WHERE osu=? AND kind='beatmap'", (detail, key))
@@ -201,6 +217,9 @@ class ProfileImages:
             if kind == 'beatmap':
                 colour = await asyncio.to_thread(dominant_colour, normalized)
                 self.service.store.run('UPDATE profile_images SET colour=? WHERE osu=? AND kind=?', (json.dumps(colour), osu, kind))
+                from tv_glass import glass_image
+                _, inks = await asyncio.to_thread(glass_image, normalized)
+                self.service.store.run('UPDATE profile_images SET panel_ink=? WHERE osu=? AND kind=?', (json.dumps(inks), osu, kind))
             current_hash = hashlib.sha256(normalized).hexdigest()
             if phase == 'display':
                 if current_hash != source_hash:
