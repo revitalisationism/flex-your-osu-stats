@@ -15,6 +15,7 @@ from aiohttp import web
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
+from profiles import Profiles
 
 
 def digest(value):
@@ -73,11 +74,12 @@ class Service:
         if len(os.environ['GAME_API_KEY']) < 32:
             raise RuntimeError('GAME_API_KEY must be a random secret of at least 32 characters')
         self.store = Store(os.getenv('DATABASE_PATH', 'links.sqlite3'))
-        self.cache = {}
         self.limits = {}
         self.access_token = None
         self.access_until = 0
         self.stats_lock = asyncio.Lock()
+        self.image_tasks = set()
+        self.profiles = Profiles(self)
 
     def throttle(self, key, seconds):
         now = time.monotonic()
@@ -187,6 +189,15 @@ class Service:
         self.store.cleanup()
         action = request.match_info['action']
         self.throttle((action, roblox), 3)
+        if action == 'settings':
+            if request.method == 'GET':
+                return web.json_response(self.profiles.preferences(roblox))
+            if request.method == 'POST':
+                return web.json_response(self.profiles.save(roblox, await request.json()))
+        if action == 'activity' and request.method == 'GET':
+            return web.json_response(await self.profiles.activity(roblox))
+        if action == 'stats' and request.method == 'GET':
+            return web.json_response(await self.profiles.stats(roblox))
         if action == 'challenge' and request.method == 'POST':
             if self.store.run('SELECT 1 FROM links WHERE roblox=?', (roblox,)).fetchone():
                 raise web.HTTPConflict(text='Already linked. Use /osuunlink first.')
@@ -208,30 +219,6 @@ class Service:
             self.store.run('DELETE FROM links WHERE roblox=?', (roblox,))
             self.store.run('DELETE FROM pending WHERE roblox=?', (roblox,))
             return web.json_response({'message': 'Link removed.'})
-        if action == 'stats' and request.method == 'GET':
-            row = self.store.run('SELECT osu FROM links WHERE roblox=?', (roblox,)).fetchone()
-            if not row:
-                return web.json_response({'linked': False})
-            osu = row['osu']
-            async with self.stats_lock:
-                now = time.monotonic()
-                self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
-                if osu not in self.cache:
-                    if self.access_until <= now:
-                        token = await self.token(grant_type='client_credentials', scope='public')
-                        self.access_token = token['access_token']
-                        self.access_until = now + max(0, token['expires_in'] - 60)
-                    user = await self.osu_request('GET', f'/api/v2/users/{osu}/osu?key=id',
-                                headers={'Authorization': 'Bearer ' + self.access_token})
-                    stats = user.get('statistics') or {}
-                    self.cache[osu] = (now + 300, {
-                        'linked': True, 'osu_id': int(osu), 'username': user['username'],
-                        'pp': stats.get('pp'), 'global_rank': stats.get('global_rank'),
-                        'country_rank': stats.get('country_rank'),
-                        'accuracy': stats.get('hit_accuracy'), 'play_count': stats.get('play_count')})
-            # Account might have been unlinked while the upstream request was running.
-            current = self.store.run('SELECT osu FROM links WHERE roblox=?', (roblox,)).fetchone()
-            return web.json_response(self.cache[osu][1] if current and current['osu'] == osu else {'linked': False})
         raise web.HTTPNotFound()
 
     async def run(self):
@@ -292,7 +279,7 @@ class Service:
         app.router.add_post('/oauth/start', self.start)
         app.router.add_get('/oauth/callback', self.callback)
         app.router.add_route('*', '/game/{roblox}/{action}', self.game)
-        app.router.add_get('/health', lambda request: web.json_response({'ok': True, 'version': 'reusable-links-v3'}))
+        app.router.add_get('/health', lambda request: web.json_response({'ok': True, 'version': 'overhead-profiles-v1'}))
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as self.http:
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()
@@ -301,6 +288,9 @@ class Service:
                 async with bot:
                     await bot.start(os.environ['DISCORD_TOKEN'])
             finally:
+                for task in self.image_tasks:
+                    task.cancel()
+                await asyncio.gather(*self.image_tasks, return_exceptions=True)
                 await runner.cleanup()
                 self.store.db.close()
 
