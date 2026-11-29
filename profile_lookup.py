@@ -32,6 +32,8 @@ async def lookup(profiles, username):
     favourite = favourites[0] if favourites else None
     return {'available':True, 'osu_id':osu, 'username':user['username'], 'mode':mode,
             'hidden':hidden, 'global_rank':None if hidden else (user.get('statistics') or {}).get('global_rank'),
+            'total_pp':None if hidden else (user.get('statistics') or {}).get('pp'),
+            'play_time':None if hidden else (user.get('statistics') or {}).get('play_time'),
             'top':top, 'favourite':None if not favourite else {
                 'title':f"{favourite.get('artist','')} - {favourite.get('title','Beatmap')}"[:220],
                 'id':str(favourite['id'])},
